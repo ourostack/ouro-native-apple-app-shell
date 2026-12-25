@@ -8,7 +8,7 @@
     {
       "name": "ouro-md",
       "repository": "https://github.com/ourostack/ouro-md.git",
-      "pinned_ref": "cfb76284a2be87eea275f376adaf697629252a56",
+      "pinned_ref": "f481b966cca3ca9c7cd57e39e2168884d8b4e303",
       "live_ref": "main",
       "local_manifest": "config/ouro-app-control-deck.json",
       "adoption_surfaces": [
