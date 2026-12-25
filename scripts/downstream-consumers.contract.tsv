@@ -2,4 +2,4 @@
 # scripts/downstream-consumers.json.
 #
 # name	repository	pinned_ref	live_ref
-ouro-md	https://github.com/ourostack/ouro-md.git	cfb76284a2be87eea275f376adaf697629252a56	main
+ouro-md	https://github.com/ourostack/ouro-md.git	f481b966cca3ca9c7cd57e39e2168884d8b4e303	main
