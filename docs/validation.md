@@ -28,6 +28,10 @@ The probe covers 25 highlights at 520x520 and the supported 460x360 minimum,
 native scroll-area/scrollbar accessibility roles and position values, and
 rendered footer buttons and first/last entries before/after scrolling, including
 available/failed update states.
+After scrolling, the probe waits until two consecutive reads of the native scroll
+position agree at the end of the history before it reads text, and re-captures a
+bounded number of times if OCR misses a token. A failure says whether the scroll
+never settled, moved after settling, or settled with the text still missing.
 Below 400 points tall, compact gaps and padding reserve room for the history
 without changing title/button typography; the normal 520x520 presentation is
 unchanged for short lists. Non-activating layout tests also cover optional
