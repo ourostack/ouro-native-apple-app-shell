@@ -389,19 +389,23 @@ private struct SurfaceProbe {
                   initialValue.doubleValue < 0.01 else {
                 throw ProbeFailure.accessibility(name: spec.name, detail: "Missing native scroll roles or initial position")
             }
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: document.frame.height - scroll.contentView.bounds.height))
-            scroll.reflectScrolledClipView(scroll.contentView)
-            guard let finalValue = scroller.accessibilityValue() as? NSNumber, finalValue.doubleValue > 0.99 else {
-                throw ProbeFailure.accessibility(name: spec.name, detail: "Native scroll position did not reach history end")
-            }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
-            renderingView.layoutSubtreeIfNeeded()
-            let scrolled = recognizeText(in: try self.renderedSurface(renderingView, name: "\(spec.name)-scrolled").image)
-            for token in [endText, "What's New", "Open Repo", "Copy Version", "Done"] {
-                guard renderedTextContains(scrolled, token) else {
-                    throw ProbeFailure.missingRenderedText(name: "\(spec.name)-scrolled", token: token, recognizedText: scrolled)
-                }
-            }
+            let settled = try settleScrollAtEnd(
+                scroll: scroll,
+                document: document,
+                scroller: scroller,
+                renderingView: renderingView,
+                name: spec.name
+            )
+            let captures = try captureScrolledText(
+                tokens: [endText, "What's New", "Open Repo", "Copy Version", "Done"],
+                settled: settled,
+                scroll: scroll,
+                document: document,
+                scroller: scroller,
+                renderingView: renderingView,
+                name: "\(spec.name)-scrolled"
+            )
+            print("\(spec.name)-scrolled: \(settled), ocrCaptures=\(captures)")
         }
 
         print(
@@ -415,6 +419,100 @@ private struct SurfaceProbe {
 
     private func viewDescendants(_ view: NSView) -> [NSView] {
         view.subviews.flatMap { [$0] + viewDescendants($0) }
+    }
+
+    private func scrollToEnd(_ scroll: NSScrollView, document: NSView) {
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: document.frame.height - scroll.contentView.bounds.height))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    private func scrollReading(_ scroll: NSScrollView, document: NSView, scroller: NSScroller) -> ScrollReading {
+        scroll.reflectScrolledClipView(scroll.contentView)
+        return ScrollReading(
+            offset: scroll.contentView.bounds.origin.y,
+            documentHeight: document.frame.height,
+            viewportHeight: scroll.contentView.bounds.height,
+            value: (scroller.accessibilityValue() as? NSNumber)?.doubleValue
+        )
+    }
+
+    /// Scrolls to the history's end, then waits until two consecutive reads, each after a run-loop turn
+    /// and a layout pass, report the same end position. Late layout that grows the history re-scrolls
+    /// to the new end; a position that never settles at the end fails with the reads it saw.
+    private func settleScrollAtEnd(
+        scroll: NSScrollView,
+        document: NSView,
+        scroller: NSScroller,
+        renderingView: NSView,
+        name: String
+    ) throws -> SettledScroll {
+        let deadline = Date().addingTimeInterval(ScrollSettling.timeout)
+        var reads: [ScrollReading] = []
+        var rescrolls = 0
+        scrollToEnd(scroll, document: document)
+        while true {
+            RunLoop.current.run(until: Date().addingTimeInterval(ScrollSettling.readInterval))
+            renderingView.layoutSubtreeIfNeeded()
+            let reading = scrollReading(scroll, document: document, scroller: scroller)
+            if reading.isAtEnd, reads.last == reading {
+                return SettledScroll(reading: reading, reads: reads.count + 1, rescrolls: rescrolls)
+            }
+            reads.append(reading)
+            guard Date() < deadline else {
+                let recent = reads.suffix(6).map(\.description).joined(separator: " -> ")
+                throw ProbeFailure.accessibility(
+                    name: name,
+                    detail: "Native scroll position did not settle at history end within "
+                        + "\(ScrollSettling.timeout)s (\(reads.count) reads, \(rescrolls) re-scrolls); last reads: \(recent)"
+                )
+            }
+            if !reading.isAtEnd {
+                scrollToEnd(scroll, document: document)
+                rescrolls += 1
+            }
+        }
+    }
+
+    /// Reads the settled viewport by OCR, re-capturing while a token is missing until a bounded deadline,
+    /// so a one-off OCR miss is told apart from text that is really absent. The scroll position must stay
+    /// where it settled for every capture.
+    private func captureScrolledText(
+        tokens: [String],
+        settled: SettledScroll,
+        scroll: NSScrollView,
+        document: NSView,
+        scroller: NSScroller,
+        renderingView: NSView,
+        name: String
+    ) throws -> Int {
+        let deadline = Date().addingTimeInterval(ScrollSettling.ocrTimeout)
+        var captures = 0
+        while true {
+            captures += 1
+            let reading = scrollReading(scroll, document: document, scroller: scroller)
+            guard reading == settled.reading else {
+                throw ProbeFailure.accessibility(
+                    name: name,
+                    detail: "Scroll moved after settling at history end: settled \(settled.reading), "
+                        + "capture \(captures) at \(reading)"
+                )
+            }
+            let recognized = recognizeText(in: try renderedSurface(renderingView, name: name).image)
+            let missing = tokens.filter { !renderedTextContains(recognized, $0) }
+            if missing.isEmpty {
+                return captures
+            }
+            guard captures < ScrollSettling.maxOCRCaptures, Date() < deadline else {
+                throw ProbeFailure.missingScrolledText(
+                    name: name,
+                    tokens: missing,
+                    recognizedText: recognized,
+                    context: "scroll \(settled); text missing in all \(captures) OCR captures"
+                )
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(ScrollSettling.readInterval))
+            renderingView.layoutSubtreeIfNeeded()
+        }
     }
 
     private func renderedSurface(_ view: NSView, name: String) throws -> RenderedSurface {
@@ -495,6 +593,41 @@ private struct SurfaceProbe {
             .replacingOccurrences(of: "“", with: "\"")
             .replacingOccurrences(of: "”", with: "\"")
             .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+    }
+}
+
+private enum ScrollSettling {
+    static let timeout: TimeInterval = 2
+    static let readInterval: TimeInterval = 0.05
+    static let ocrTimeout: TimeInterval = 4
+    static let maxOCRCaptures = 4
+}
+
+private struct ScrollReading: Equatable, CustomStringConvertible {
+    var offset: CGFloat
+    var documentHeight: CGFloat
+    var viewportHeight: CGFloat
+    var value: Double?
+
+    var isAtEnd: Bool {
+        (value ?? 0) > 0.99
+    }
+
+    var description: String {
+        let scrollValue = value.map { String(format: "%.3f", $0) } ?? "nil"
+        return "offset=\(String(format: "%.1f", Double(offset))) "
+            + "document=\(String(format: "%.1f", Double(documentHeight))) "
+            + "viewport=\(String(format: "%.1f", Double(viewportHeight))) value=\(scrollValue)"
+    }
+}
+
+private struct SettledScroll: CustomStringConvertible {
+    var reading: ScrollReading
+    var reads: Int
+    var rescrolls: Int
+
+    var description: String {
+        "settled after \(reads) reads, \(rescrolls) re-scrolls at \(reading)"
     }
 }
 
@@ -586,6 +719,7 @@ private enum ProbeFailure: Error, CustomStringConvertible {
     case insufficientRender(name: String, nonBlankPixels: Int, totalPixels: Int, ratio: Double, minimumRatio: Double)
     case missingBitmap(name: String)
     case missingRenderedText(name: String, token: String, recognizedText: Set<String>)
+    case missingScrolledText(name: String, tokens: [String], recognizedText: Set<String>, context: String)
     case unexpectedRenderedText(name: String, token: String, recognizedText: Set<String>)
     case accessibility(name: String, detail: String)
 
@@ -600,6 +734,9 @@ private enum ProbeFailure: Error, CustomStringConvertible {
         case let .missingRenderedText(name, token, recognizedText):
             let observed = recognizedText.sorted().joined(separator: " | ")
             return "\(name) missing rendered text token: \(token); recognized: \(observed)"
+        case let .missingScrolledText(name, tokens, recognizedText, context):
+            let observed = recognizedText.sorted().joined(separator: " | ")
+            return "\(name) missing rendered text token: \(tokens.joined(separator: ", ")) (\(context)); recognized: \(observed)"
         case let .unexpectedRenderedText(name, token, recognizedText):
             let observed = recognizedText.sorted().joined(separator: " | ")
             return "\(name) rendered forbidden text token: \(token); recognized: \(observed)"
